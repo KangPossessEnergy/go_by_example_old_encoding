@@ -1,29 +1,30 @@
 # 后台管理练习
 
-一个由 Go 服务和 React 前端组成的小后台，只有登录和用户管理两个模块。首次启动时创建管理员。管理员可以登录、退出、搜索用户、按状态筛选、新增、编辑、启用、停用和删除用户。列表中创建的是受管理的普通账号，后台登录权限属于初始管理员。
+技术栈为 **Go、Gin、GORM、MySQL、Redis**，前端用 React 和 Umi 4。管理员可以登录、退出、搜索、新增、编辑、停用和删除用户。普通用户的数据保存在 MySQL，登录后台的权限属于初始管理员。每次登录签发一个 Redis 会话，有效期为 8 小时。
 
-**想自己写后端？** 从 [手写 services：从空目录到前后端联调](docs/services-workshop.md) 的第 0 课开始。`services/` 是可以随时对照的完整实现，`web/` 可以直接连到你写的服务。
+**想自己写后端，从[手写 services 教程](docs/services-workshop.md)第 0 课开始。** `services-practice/` 是你的练习目录，`services/` 是完整参考实现。下面的快速启动会运行参考版。两者可以使用同一个前端。
 
-## 先跑一遍
+## 启动参考版
 
-从仓库根目录打开两个终端。需要 Go 1.22 或更高版本、支持 CGO 的 C 编译器，以及 Node.js 20.19+（20.x）或 22.12+。前端按 pnpm 9.15.0 锁定依赖。SQLite 由 Go 驱动嵌入进程。首次安装前后端依赖时需要可用的 Go 模块代理和 npm 仓库。
+需要 Go 1.25+、带 Compose v2 的 Docker，以及 Node.js 20.19+（20.x）或 22.12+。前端依赖锁定在 pnpm 9.15.0。也可以使用已有的 MySQL 和 Redis，连接方式见下文。
 
-**终端一 · 后端**
-
-执行 `read` 后输入你设置的管理员密码（8–72 字节），按回车。输入时终端会隐藏密码。
+**终端一，启动数据库和后端。** 从仓库根目录运行：
 
 ```sh
-cd admin/services
+cd admin
+docker compose up -d --wait
+docker compose ps
+cd services
+export ADMIN_MYSQL_DSN='workshop:workshop-local-pass@tcp(127.0.0.1:13306)/admin_workshop?charset=utf8mb4&parseTime=true&loc=UTC'
+export ADMIN_REDIS_ADDR='127.0.0.1:16379'
 read -rs ADMIN_PASSWORD
 export ADMIN_PASSWORD
 go run ./cmd/api
 ```
 
-后台默认监听 `127.0.0.1:8088`。首次启动的账号为 `admin`，数据库保存在当前目录的 `data/admin.db`。已有数据库时直接运行 `go run ./cmd/api` 即可。修改已有管理员的密码请使用用户管理页，设置启动变量仅用于初始化。
+执行 `read` 后输入自己设置的后台管理员密码（8–72 字节），按回车。默认管理员用户名是 `admin`。已有管理员时可省略 `ADMIN_PASSWORD`，重启不会改写密码。MySQL 使用独立的数据卷，首次启动自动执行[用户表迁移](services/migrations/001_users.sql)。Redis 使用 AOF 和自己的数据卷。服务默认监听 `127.0.0.1:8088`。
 
-**终端二 · 前端**
-
-以下命令通过 Corepack 使用项目声明的 pnpm 版本。若已安装 pnpm 9.15.0，也可以直接运行 `pnpm`。
+**终端二，启动页面。** 从仓库根目录运行：
 
 ```sh
 cd admin/web
@@ -31,26 +32,46 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm dev
 ```
 
-打开 [本地后台](http://127.0.0.1:5173)，用刚设置的账号和密码登录。Umi 管理 `/login` 和 `/users` 两条页面路由，并把同源的 `/api` 请求转发到 `127.0.0.1:8088`。刷新页面会从服务端恢复登录状态。
+打开[本地后台](http://127.0.0.1:5173)，用刚设置的管理员账号登录。Umi 把 `/api` 请求转给 Go 服务。练习结束可从 `admin/` 执行 `docker compose stop`。这里的 MySQL 示例口令仅用于 Compose 本机练习环境。
 
-## 结构和参考项目的对应关系
+## 连接已有 MySQL 和 Redis
 
-| 关注点 | smart.clip 中的位置 | 本项目的位置 |
-| --- | --- | --- |
-| Umi 配置、路由和开发代理 | `web/config/config.ts`、`web/config/routes.ts` | [Umi 配置](web/config/config.ts)、[页面路由](web/config/routes.ts) |
-| 页面、布局、按业务组织的客户端请求、共享 HTTP 逻辑 | `web/src/pages`、`layouts`、`services`、`utils/http.ts` | `web/src/` 下相应目录 |
-| 可执行程序和依赖组装 | `service/cmd/api`、`service/internal/app` | `services/cmd/api`、`services/internal/app` |
-| 路由、业务规则、基础设施 | `service/internal/httpapi`、`modules`、`platform` | `services/internal/` 下相应目录 |
-
-参考项目的后端目录名是 `service`，这里按练习约定取名 `services`。前端使用 React、TypeScript 和 Umi 4，Go 服务使用标准库路由和 SQLite。练习重点是一条请求如何从页面一路走到持久化，以及各层应该负责哪部分代码。
-
-## 验证
-
-从仓库根目录执行，两条命令分别验证后端和前端。
+准备一个独立的 MySQL 8.4 数据库，字符集为 `utf8mb4`。使用有建表权限的账号在目标库执行一次迁移，例如在 `admin/services` 运行：
 
 ```sh
-(cd admin/services && go test ./...)
-(cd admin/web && corepack pnpm typecheck && corepack pnpm build)
+mysql -h 127.0.0.1 -P 3306 -u workshop -p admin_workshop < migrations/001_users.sql
 ```
 
-手工验收可以按这个顺序走一遍：登录 → 新建用户 → 搜索该用户 → 修改显示名或停用 → 刷新并确认修改已保存 → 删除练习用户 → 退出。服务端的错误分支、会话失效和逐接口的 curl 验收见[手写教程](docs/services-workshop.md)。
+运行期的 MySQL 账号需对 users 表拥有 SELECT、INSERT、UPDATE、DELETE 权限。设置下面的变量再运行 `go run ./cmd/api`。Go 服务只连接你指定的库。若有旧版 `.db` 文件，切换后需在 MySQL 初始化管理员；旧文件中的用户不会自动导入。
+
+| 环境变量 | 用途 |
+| --- | --- |
+| ADMIN_MYSQL_DSN | 必填，格式为 `用户:密码@tcp(主机:端口)/库名?charset=utf8mb4&parseTime=true&loc=UTC` |
+| ADMIN_REDIS_ADDR | Redis 地址，缺省为 127.0.0.1:6379。使用本项目 Compose 时指定 127.0.0.1:16379 |
+| ADMIN_REDIS_PASSWORD | Redis 连接密码，按实例配置填写 |
+| ADMIN_REDIS_PREFIX | Redis 会话键前缀，默认 admin。不同环境共用 Redis 时取不同值 |
+| ADMIN_ADDR | Go 服务地址，默认 127.0.0.1:8088 |
+| ADMIN_USERNAME、ADMIN_PASSWORD | 首次初始化使用的后台管理员凭据 |
+
+## 和智剪的架构对应
+
+| 职责 | 智剪 | 本项目 |
+| --- | --- | --- |
+| Umi 页面、路由和开发代理 | web/config、web/src | [路由](web/config/routes.ts)、[代理](web/config/config.ts)、[页面](web/src/pages) |
+| 启动与资源装配 | service/cmd/api、internal/app、internal/httpapi/application.go | [入口](services/cmd/api/main.go)、[装配 MySQL 和 Redis](services/internal/app/run.go) |
+| Gin 路由与业务模块 | service/internal/httpapi、internal/modules | [路由](services/internal/httpapi/router.go)、[用户](services/internal/modules/users/service.go)、[认证](services/internal/modules/auth/service.go) |
+| 存储驱动和建表版本 | service/internal/platform、service/migrations | [MySQL 连接池](services/internal/platform/mysql/db.go)、[Redis 客户端](services/internal/platform/rediscache/client.go)、[SQL 迁移](services/migrations) |
+
+## 运行测试
+
+启动上面的 Compose 依赖后，从仓库根目录执行以下命令验证真实存储行为。测试使用独立的建库账号，新建随机命名的数据库和 Redis 键前缀，结束时清理本次数据。
+
+```sh
+cd admin/services
+export ADMIN_TEST_MYSQL_DSN='root:workshop-local-root@tcp(127.0.0.1:13306)/'
+export ADMIN_TEST_REDIS_ADDR='127.0.0.1:16379'
+go test -v -count=1 ./...
+go vet ./...
+```
+
+测试检查权限、大小写重名、筛选分页、重连后的持久化、Redis TTL、退出及改密后的会话失效。未设置两个测试地址时，真实存储用例会显示 SKIP。前端在 `admin/web` 执行 `corepack pnpm typecheck` 和 `corepack pnpm build`。

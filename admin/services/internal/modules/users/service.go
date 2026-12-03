@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
-	"github.com/mattn/go-sqlite3"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 const Active = "active"
@@ -32,6 +33,26 @@ type User struct {
 	CreatedAt   string `json:"createdAt"`
 }
 
+type record struct {
+	ID             int64
+	Username       string
+	DisplayName    string
+	PasswordHash   string
+	Status         string
+	IsAdmin        bool
+	SessionVersion uint64
+	CreatedAt      time.Time
+}
+
+func (record) TableName() string { return "users" }
+
+func (r record) public() User {
+	return User{
+		ID: r.ID, Username: r.Username, DisplayName: r.DisplayName,
+		Status: r.Status, CreatedAt: r.CreatedAt.UTC().Format(time.RFC3339),
+	}
+}
+
 type CreateInput struct {
 	Username    string `json:"username"`
 	DisplayName string `json:"displayName"`
@@ -50,45 +71,34 @@ type Page struct {
 	Total int    `json:"total"`
 }
 
-type Service struct{ db *sql.DB }
+type Service struct{ db *gorm.DB }
 
-func New(db *sql.DB) *Service { return &Service{db: db} }
+func New(db *gorm.DB) *Service { return &Service{db: db} }
+
+func (s *Service) adminExists(ctx context.Context) (bool, error) {
+	var count int64
+	err := s.db.WithContext(ctx).Model(&record{}).Where("is_admin = ?", true).Count(&count).Error
+	return count > 0, err
+}
 
 func (s *Service) Bootstrap(ctx context.Context, username, password string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	var exists bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM users WHERE is_admin = 1)").Scan(&exists); err != nil || exists {
+	exists, err := s.adminExists(ctx)
+	if err != nil || exists {
 		return err
 	}
 	if password == "" {
 		return errors.New("首次启动需要设置 ADMIN_PASSWORD")
 	}
 	input := CreateInput{Username: username, DisplayName: "管理员", Password: password, Status: Active}
-	if _, err := insert(ctx, tx, input, true); err != nil {
-		return err
+	_, err = s.insert(ctx, input, true)
+	// 并发启动时，唯一索引只允许一个实例创建管理员。
+	if errors.Is(err, ErrDuplicate) {
+		exists, checkErr := s.adminExists(ctx)
+		if checkErr != nil || exists {
+			return checkErr
+		}
 	}
-	return tx.Commit()
-}
-
-type executor interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-const publicColumns = "id, username, display_name, status, created_at"
-
-type scanner interface{ Scan(...any) error }
-
-func scanUser(row scanner) (User, error) {
-	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Status, &u.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return u, ErrNotFound
-	}
-	return u, err
+	return err
 }
 
 func validName(name string) bool {
@@ -106,10 +116,10 @@ func hashPassword(password string) (string, error) {
 }
 
 func (s *Service) Create(ctx context.Context, input CreateInput) (User, error) {
-	return insert(ctx, s.db, input, false)
+	return s.insert(ctx, input, false)
 }
 
-func insert(ctx context.Context, db executor, input CreateInput, admin bool) (User, error) {
+func (s *Service) insert(ctx context.Context, input CreateInput, admin bool) (User, error) {
 	input.Username = strings.TrimSpace(input.Username)
 	input.DisplayName = strings.TrimSpace(input.DisplayName)
 	if !usernameRE.MatchString(input.Username) {
@@ -128,107 +138,134 @@ func insert(ctx context.Context, db executor, input CreateInput, admin bool) (Us
 	if err != nil {
 		return User{}, err
 	}
-	user, err := scanUser(db.QueryRowContext(ctx, `INSERT INTO users
-		(username, display_name, password_hash, status, is_admin) VALUES (?, ?, ?, ?, ?) RETURNING `+publicColumns,
-		input.Username, input.DisplayName, hash, input.Status, admin))
-	var dbErr sqlite3.Error
-	if errors.As(err, &dbErr) && dbErr.ExtendedCode == sqlite3.ErrConstraintUnique {
+	row := record{
+		Username: input.Username, DisplayName: input.DisplayName, PasswordHash: hash,
+		Status: input.Status, IsAdmin: admin, SessionVersion: 1,
+	}
+	err = s.db.WithContext(ctx).Create(&row).Error
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
 		return User{}, ErrDuplicate
 	}
-	return user, err
+	if err != nil {
+		return User{}, err
+	}
+	return row.public(), nil
 }
+
+const publicColumns = "id, username, display_name, status, created_at"
 
 func (s *Service) List(ctx context.Context, search, status string, page, size int) (Page, error) {
 	if page < 1 || page > 1000000 || size < 1 || size > 100 || (status != "" && !validStatus(status)) {
 		return Page{}, fmt.Errorf("%w：分页参数或用户状态无效", ErrInvalid)
 	}
-	filter := ` FROM users WHERE (? = '' OR status = ?) AND
-		(instr(lower(username), lower(?)) > 0 OR instr(lower(display_name), lower(?)) > 0)`
-	search = strings.TrimSpace(search)
-	args := []any{status, status, search, search}
 	result := Page{Items: []User{}}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return Page{}, err
-	}
-	defer tx.Rollback()
-	if err := tx.QueryRowContext(ctx, "SELECT count(*)"+filter, args...).Scan(&result.Total); err != nil {
-		return Page{}, err
-	}
-	rows, err := tx.QueryContext(ctx, "SELECT "+publicColumns+filter+" ORDER BY id DESC LIMIT ? OFFSET ?", append(args, size, (page-1)*size)...)
-	if err != nil {
-		return Page{}, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		user, err := scanUser(rows)
-		if err != nil {
-			return Page{}, err
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		query := tx.Model(&record{})
+		if status != "" {
+			query = query.Where("status = ?", status)
 		}
-		result.Items = append(result.Items, user)
-	}
-	if err := rows.Err(); err != nil {
+		if q := strings.TrimSpace(search); q != "" {
+			query = query.Where("(LOCATE(?, username) > 0 OR LOCATE(?, display_name) > 0)", q, q)
+		}
+		var count int64
+		if err := query.Count(&count).Error; err != nil {
+			return err
+		}
+		result.Total = int(count)
+		var rows []record
+		if err := query.Select(publicColumns).Order("id DESC").Limit(size).Offset((page - 1) * size).Find(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			result.Items = append(result.Items, row.public())
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
 		return Page{}, err
 	}
-	return result, tx.Commit()
+	return result, nil
 }
 
 func (s *Service) Update(ctx context.Context, actor, id int64, input UpdateInput) (User, error) {
-	if input.DisplayName == nil && input.Status == nil && input.Password == nil {
-		return User{}, fmt.Errorf("%w：至少填写一个修改字段", ErrInvalid)
-	}
+	changes := make(map[string]any)
 	if input.DisplayName != nil {
-		*input.DisplayName = strings.TrimSpace(*input.DisplayName)
-		if !validName(*input.DisplayName) {
+		name := strings.TrimSpace(*input.DisplayName)
+		if !validName(name) {
 			return User{}, fmt.Errorf("%w：显示名称应为 1 至 64 个字符", ErrInvalid)
 		}
+		changes["display_name"] = name
 	}
 	if input.Status != nil {
 		if !validStatus(*input.Status) {
 			return User{}, fmt.Errorf("%w：用户状态无效", ErrInvalid)
 		}
-		if actor == id && *input.Status == Disabled {
-			return User{}, ErrSelf
+		if *input.Status == Disabled {
+			if actor == id {
+				return User{}, ErrSelf
+			}
+			changes["session_version"] = gorm.Expr("session_version + 1")
 		}
+		changes["status"] = *input.Status
 	}
-	var hash *string
 	if input.Password != nil {
-		h, err := hashPassword(*input.Password)
+		hash, err := hashPassword(*input.Password)
 		if err != nil {
 			return User{}, err
 		}
-		hash = &h
+		changes["password_hash"] = hash
+		changes["session_version"] = gorm.Expr("session_version + 1")
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return User{}, err
+	if len(changes) == 0 {
+		return User{}, fmt.Errorf("%w：至少填写一个修改字段", ErrInvalid)
 	}
-	defer tx.Rollback()
-	user, err := scanUser(tx.QueryRowContext(ctx, `UPDATE users SET display_name=coalesce(?, display_name),
-		status=coalesce(?, status), password_hash=coalesce(?, password_hash) WHERE id=? RETURNING `+publicColumns,
-		input.DisplayName, input.Status, hash, id))
-	if err != nil {
-		return User{}, err
-	}
-	if hash != nil || user.Status == Disabled {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE user_id = ?", id); err != nil {
-			return User{}, err
+	var updated record
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&record{}).Where("id = ?", id).Updates(changes).Error; err != nil {
+			return err
 		}
+		return tx.Select(publicColumns).Take(&updated, id).Error
+	})
+	if err != nil {
+		return User{}, lookupError(err)
 	}
-	return user, tx.Commit()
+	return updated.public(), nil
 }
 
 func (s *Service) Delete(ctx context.Context, actor, id int64) error {
 	if actor == id {
 		return ErrSelf
 	}
-	result, err := s.db.ExecContext(ctx, "DELETE FROM users WHERE id = ?", id)
-	if err != nil {
-		return err
+	result := s.db.WithContext(ctx).Delete(&record{}, id)
+	if result.Error == nil && result.RowsAffected == 0 {
+		return ErrNotFound
 	}
-	count, err := result.RowsAffected()
-	if err == nil && count == 0 {
+	return result.Error
+}
+
+func lookupError(err error) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return ErrNotFound
 	}
 	return err
+}
+
+func (s *Service) AdminCredentials(ctx context.Context, username string) (User, string, uint64, error) {
+	var row record
+	err := s.db.WithContext(ctx).Where("username = ? AND is_admin = ? AND status = ?",
+		strings.TrimSpace(username), true, Active).Take(&row).Error
+	if err != nil {
+		return User{}, "", 0, lookupError(err)
+	}
+	return row.public(), row.PasswordHash, row.SessionVersion, nil
+}
+
+func (s *Service) AdminForSession(ctx context.Context, id int64, version uint64) (User, error) {
+	var row record
+	err := s.db.WithContext(ctx).Select(publicColumns).Where("id = ? AND is_admin = ? AND status = ? AND session_version = ?",
+		id, true, Active, version).Take(&row).Error
+	if err != nil {
+		return User{}, lookupError(err)
+	}
+	return row.public(), nil
 }

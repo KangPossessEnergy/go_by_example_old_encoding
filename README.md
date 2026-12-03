@@ -15,7 +15,7 @@ https://gobyexample.com/ 英文版
 ### 3. Web 后端实战
 
 - 先用 Gin 写一个返回 JSON 的接口，再练习路由分组和请求参数绑定。[Gin 中文快速入门](https://gin-gonic.com/zh-cn/docs/quickstart/)
-- 用 GORM 连接 SQLite 或 MySQL，把接口的数据写入数据库，练习增删改查。[GORM 连接数据库](https://gorm.io/zh_CN/docs/connecting_to_the_database.html)
+- 跟着本仓库的后台练习，用 Gin 写接口、GORM 读写 MySQL，用 Redis 管理登录会话。[后台手写教程](admin/docs/services-workshop.md)
 - 写完小项目后，参考 Gin-Vue-Admin 的后台管理项目结构，了解前后端如何配合，以及认证和权限如何组织。[Gin-Vue-Admin 项目介绍](https://www.gin-vue-admin.com/guide/introduce/project.html)
 
 ### 4. 进阶阅读

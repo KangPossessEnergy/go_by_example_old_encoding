@@ -2,36 +2,22 @@ package httpapi_test
 
 import (
 	"context"
-	"database/sql"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"example.com/admin/services/internal/httpapi"
 	"example.com/admin/services/internal/modules/auth"
 	"example.com/admin/services/internal/modules/users"
-	"example.com/admin/services/internal/platform/sqlite"
 )
 
 const loginBody = `{"username":"admin","password":"test-admin-pass"}`
-
-func setup(t *testing.T) (http.Handler, *sql.DB) {
-	t.Helper()
-	db, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	service := users.New(db)
-	if err := service.Bootstrap(context.Background(), "admin", "test-admin-pass"); err != nil {
-		t.Fatal(err)
-	}
-	return httpapi.New(auth.New(db), service), db
-}
 
 func request(t *testing.T, h http.Handler, method, path, body string, cookie *http.Cookie, status int) *httptest.ResponseRecorder {
 	t.Helper()
@@ -60,7 +46,7 @@ func unpack[T any](t *testing.T, response *httptest.ResponseRecorder) T {
 }
 
 func TestUserManagement(t *testing.T) {
-	h, _ := setup(t)
+	h := setup(t).router(t)
 	request(t, h, "GET", "/api/users", "", nil, 401)
 	login := request(t, h, "POST", "/api/auth/login", loginBody, nil, 200)
 	admin := unpack[users.User](t, login)
@@ -78,6 +64,11 @@ func TestUserManagement(t *testing.T) {
 	request(t, h, "POST", "/api/auth/login", `{"username":"reader","password":"reader-pass"}`, nil, 401)
 	request(t, h, "POST", "/api/users", strings.Replace(body, "reader-pass", "short", 1), cookie, 400)
 	request(t, h, "GET", "/api/users?page=wrong", "", cookie, 400)
+
+	literal := unpack[users.Page](t, request(t, h, "GET", "/api/users?q=%25", "", cookie, 200))
+	if literal.Total != 0 || literal.Items == nil {
+		t.Fatalf("literal percent search: %+v", literal)
+	}
 
 	path := "/api/users/" + strconv.FormatInt(user.ID, 10)
 	request(t, h, "PATCH", path, `{"status":"disabled","displayName":"Reader Name"}`, cookie, 200)
@@ -102,7 +93,8 @@ func TestUserManagement(t *testing.T) {
 }
 
 func TestSessionLifecycle(t *testing.T) {
-	h, db := setup(t)
+	env := setup(t)
+	h := env.router(t)
 	login := func() *http.Cookie {
 		return request(t, h, "POST", "/api/auth/login", loginBody, nil, 200).Result().Cookies()[0]
 	}
@@ -111,7 +103,12 @@ func TestSessionLifecycle(t *testing.T) {
 	request(t, h, "POST", "/api/auth/logout", "", first, 204)
 	request(t, h, "GET", "/api/auth/me", "", first, 401)
 	request(t, h, "GET", "/api/auth/me", "", other, 200)
-	if _, err := db.Exec("UPDATE sessions SET expires_at=0"); err != nil {
+	key := fmt.Sprintf("%s:session:%x", env.name, sha256.Sum256([]byte(other.Value)))
+	ttl, err := env.cache.TTL(t.Context(), key).Result()
+	if err != nil || ttl < auth.Lifetime-time.Minute || ttl > auth.Lifetime {
+		t.Fatalf("session TTL=%s, err=%v", ttl, err)
+	}
+	if err := env.cache.PExpireAt(t.Context(), key, time.Unix(1, 0)).Err(); err != nil {
 		t.Fatal(err)
 	}
 	request(t, h, "GET", "/api/auth/me", "", other, 401)
@@ -121,8 +118,17 @@ func TestSessionLifecycle(t *testing.T) {
 	request(t, h, "GET", "/api/users", "", first, 401)
 	request(t, h, "GET", "/api/users", "", other, 401)
 	request(t, h, "POST", "/api/auth/login", loginBody, nil, 401)
-	if err := users.New(db).Bootstrap(context.Background(), "second", ""); err != nil {
+	if err := users.New(env.db).Bootstrap(context.Background(), "second", ""); err != nil {
 		t.Fatalf("existing admin should survive restart without a password: %v", err)
 	}
 	request(t, h, "POST", "/api/auth/login", `{"username":"admin","password":"new-admin-pass"}`, nil, 200)
+}
+
+func TestHTTPBoundary(t *testing.T) {
+	h := httpapi.New(nil, nil)
+	request(t, h, "GET", "/api/users", "", nil, 401)
+	request(t, h, "GET", "/api/auth/me", "", nil, 401)
+	request(t, h, "POST", "/api/auth/logout", "", nil, 204)
+	request(t, h, "POST", "/api/auth/login", "{", nil, 400)
+	request(t, h, "POST", "/api/auth/login", "", nil, 415)
 }

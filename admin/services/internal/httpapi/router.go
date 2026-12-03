@@ -10,6 +10,7 @@ import (
 
 	"example.com/admin/services/internal/modules/auth"
 	"example.com/admin/services/internal/modules/users"
+	"github.com/gin-gonic/gin"
 )
 
 type API struct {
@@ -17,53 +18,55 @@ type API struct {
 	users *users.Service
 }
 
-func New(authService *auth.Service, userService *users.Service) http.Handler {
+func New(authService *auth.Service, userService *users.Service) *gin.Engine {
 	a := API{authService, userService}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/auth/login", a.login)
-	mux.HandleFunc("GET /api/auth/me", a.requireAdmin(a.me))
-	mux.HandleFunc("POST /api/auth/logout", a.logout)
-	mux.HandleFunc("GET /api/users", a.requireAdmin(a.listUsers))
-	mux.HandleFunc("POST /api/users", a.requireAdmin(a.createUser))
-	mux.HandleFunc("PATCH /api/users/{id}", a.requireAdmin(a.updateUser))
-	mux.HandleFunc("DELETE /api/users/{id}", a.requireAdmin(a.deleteUser))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Sec-Fetch-Site") == "cross-site" {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "禁止跨站操作"})
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
+	router := gin.New()
+	router.HandleMethodNotAllowed = true
+	router.Use(gin.Recovery(), requestHeaders)
+
+	api := router.Group("/api")
+	api.POST("/auth/login", a.login)
+	api.POST("/auth/logout", a.logout)
+	protected := api.Group("", a.requireAdmin)
+	protected.GET("/auth/me", a.me)
+	protected.GET("/users", a.listUsers)
+	protected.POST("/users", a.createUser)
+	protected.PATCH("/users/:id", a.updateUser)
+	protected.DELETE("/users/:id", a.deleteUser)
+	return router
 }
 
-func readJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+func requestHeaders(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	method := c.Request.Method
+	if method != http.MethodGet && method != http.MethodHead && c.GetHeader("Sec-Fetch-Site") == "cross-site" {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "禁止跨站操作"})
+		return
+	}
+	c.Next()
+}
+
+func readJSON(c *gin.Context, dst any) bool {
+	kind, _, _ := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if kind != "application/json" {
-		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "请发送 application/json"})
+		c.AbortWithStatusJSON(http.StatusUnsupportedMediaType, gin.H{"error": "请发送 application/json"})
 		return false
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
+	decoder := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 16384))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求 JSON 格式或字段有误"})
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "请求 JSON 格式或字段有误"})
 		return false
 	}
 	return true
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+func data(c *gin.Context, status int, v any) {
+	c.JSON(status, gin.H{"data": v})
 }
 
-func data(w http.ResponseWriter, status int, v any) {
-	writeJSON(w, status, map[string]any{"data": v})
-}
-
-func fail(w http.ResponseWriter, err error) {
+func fail(c *gin.Context, err error) {
 	var status int
 	switch {
 	case errors.Is(err, auth.ErrCredentials), errors.Is(err, auth.ErrSession):
@@ -79,5 +82,5 @@ func fail(w http.ResponseWriter, err error) {
 		status = http.StatusInternalServerError
 		err = errors.New("服务暂时不可用")
 	}
-	writeJSON(w, status, map[string]string{"error": err.Error()})
+	c.AbortWithStatusJSON(status, gin.H{"error": err.Error()})
 }

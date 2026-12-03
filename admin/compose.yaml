@@ -1,0 +1,39 @@
+name: admin-workshop
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: admin_workshop
+      MYSQL_USER: workshop
+      MYSQL_PASSWORD: workshop-local-pass
+      MYSQL_ROOT_PASSWORD: workshop-local-root
+      MYSQL_ROOT_HOST: "%"
+    ports:
+      - "127.0.0.1:13306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./services/migrations/001_users.sql:/docker-entrypoint-initdb.d/001_users.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql --protocol=TCP -h 127.0.0.1 -u $$MYSQL_USER $$MYSQL_DATABASE -e 'SELECT id FROM users LIMIT 0'"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:16379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  mysql-data:
+  redis-data:

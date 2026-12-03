@@ -1,214 +1,233 @@
-# 手写 services：从空目录到前后端联调
+# 用 Go、Gin、GORM、MySQL 和 Redis 手写一个后台服务
 
-这份练习面向已经写过 Go 的结构体、方法和错误处理，第一次想把它们拼成后台服务的人。终点是用旁边现成的 `web/` 登录，添加一名用户，重启 Go 进程后依然能查到他。
+目标是用现成的 Umi 页面登录、新增一位用户，然后亲眼看到两件事：MySQL 里多了一行用户记录，Redis 里多了一个带过期时间的登录会话。最后修改管理员密码，验证两台浏览器里的旧会话一起失效。
 
-每一课先读“动手”，合上参考实现，写到能通过本课的验收再往下走。遇到陌生的库函数，先用 `go doc 包名.函数名` 看签名。卡住时可以只打开本课链接的那一个参考文件，找到自己缺的那一步再回来写。
+在 `admin/services-practice/` 里写自己的代码，`admin/services/` 放参考实现。每课先独立写到验收点，遇到具体问题再打开课末对应的文件。建议准备三个终端，分别运行 Go 服务、执行 curl 和数据库命令、运行前端。教程中的 Compose 命令假设当前目录是 `admin/services-practice`，所以都用 `-f ../compose.yaml` 指定配置。
 
-## 第 0 课 · 留一块空地
+## 第 0 课 · 确认分层，接通两个真实服务
 
-从仓库根目录执行以下命令。参考实现在 `admin/services`，你手写的代码放在旁边的 `admin/services-practice`。两个目录各有自己的 `go.mod`，可以使用相同的模块名。后面的后端命令都在练习目录执行。
-
-```sh
-mkdir -p admin/services-practice/cmd/api
-cd admin/services-practice
-go mod init example.com/admin/services
-go version
-go env CGO_ENABLED
-cc --version
-```
-
-确认 Go 版本至少为 1.22，后面会用到带 HTTP 方法的路由模式和路径参数。SQLite 驱动会编译 C 代码。最后两项应当分别输出 `1` 和编译器版本。下面用到的 `sqlite3` 命令仅用于手工查看数据，启动应用只需要 Go 驱动。本教程的命令适用于 macOS 的 zsh 和 Linux 的 Bash。
-
-先画两条链路，以后每写一个文件，试着在图上指出它所在的位置。
+智剪从 `service/cmd/api` 启动，通过 `internal/app` 装配服务，在 `internal/httpapi` 注册 Gin 路由，在 `internal/modules` 实现业务，用 `internal/platform` 封装基础设施。本练习保留这些边界。先在纸上追踪一条请求：
 
 ```text
-启动：cmd/api → internal/app → 打开数据库、初始化管理员、组装路由、监听端口
-请求：浏览器 → /api → internal/httpapi → internal/modules → SQLite
+Umi /users → /api/users → Gin 鉴权 → Redis 查 Cookie 对应的会话
+                                     ↓
+                                MySQL 确认管理员和会话版本
+                                     ↓
+                          users.List → GORM → MySQL → JSON
 ```
 
-把“登录后能列出用户”拆开来看：浏览器在登录成功时收到 Cookie，下一次请求列表时自动带上 Cookie。服务端需要把这一串凭据认回同一位管理员。用户记录、密码校验和登录会话各有不同的生命周期，下面分别实现。
+从仓库根目录开始：
 
-## 第 1 课 · 先让一个请求往返
+```sh
+cd admin/services-practice
+go version
+go list -m
+docker compose -f ../compose.yaml up -d --wait
+docker compose -f ../compose.yaml ps
+```
 
-**动手。** 新建 `cmd/api/main.go`，只实现这一版临时入口。它会把端口、路由、响应类型这三个常见问题单独暴露出来。
+仓库已经有练习用的 `go.mod`，保留它。用 `go list -m` 输出的模块名作为自己代码的 import 前缀，当前是 `example.com/admin/services-practice`。参考答案使用 `example.com/admin/services`。从全新目录重做时，先运行 `go mod init example.com/admin/services-practice`。参考服务的 Go 版本要求见[依赖清单](../services/go.mod)，练习目录按自己的 go.mod 选择工具链。
+
+Compose 将 MySQL 和 Redis 的端口分别映射到回环地址的 13306 和 16379。运行以下命令，从两个服务内部各做一次实际请求。MySQL 提示输入密码时，填本地练习账号的密码 `workshop-local-pass`。
+
+```sh
+docker compose -f ../compose.yaml exec mysql mysql -uworkshop -p admin_workshop -e "SELECT DATABASE(), VERSION()"
+docker compose -f ../compose.yaml exec redis redis-cli PING
+```
+
+**验收**　MySQL 返回 `admin_workshop` 和服务器版本，Redis 返回 `PONG`。Compose 已将参考版的 users 表建在 admin_workshop。为了能从空表结构练起，再准备一个自己的数据库。下面命令会提示输入本机 Compose 的 MySQL root 密码 `workshop-local-root`。
+
+```sh
+docker compose -f ../compose.yaml exec mysql mysql -uroot -p -e "CREATE DATABASE IF NOT EXISTS adminpractice CHARACTER SET utf8mb4; GRANT ALL PRIVILEGES ON adminpractice.* TO 'workshop'@'%';"
+```
+
+在运行 Go 的终端设置连接参数，后续各课继续用这个终端。给练习库配上独立的 Redis 前缀，使参考版的 Cookie 与这里的会话互相隔离。
+
+```sh
+export ADMIN_MYSQL_DSN='workshop:workshop-local-pass@tcp(127.0.0.1:13306)/adminpractice?charset=utf8mb4&parseTime=true&loc=UTC'
+export ADMIN_REDIS_ADDR='127.0.0.1:16379'
+export ADMIN_REDIS_PREFIX='practice'
+```
+
+使用已有 MySQL 和 Redis 时，把 DSN 中的账号、地址和库名以及 Redis 的地址、密码、键前缀换成你自己的练习环境。先建一个独立的 `utf8mb4` 数据库，将本项目的迁移应用到该库。共用一个 Redis 实例的不同后台应使用不同前缀。对照[本地服务配置](../compose.yaml)。
+
+## 第 1 课 · 手写第一个 Gin 接口
+
+建 `cmd/api/main.go`，这一版只用于练习路由，不需要登录。让 Gin 监听 8088，给 GET 请求返回 JSON：
 
 ```go
 package main
 
 import (
-    "encoding/json"
     "log"
     "net/http"
+
+    "github.com/gin-gonic/gin"
 )
 
 func main() {
-    mux := http.NewServeMux()
-    mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-        w.Header().Set("Content-Type", "application/json")
-        json.NewEncoder(w).Encode(map[string]string{"message": "pong"})
+    router := gin.New()
+    router.Use(gin.Recovery())
+    router.GET("/api/ping", func(c *gin.Context) {
+        c.JSON(http.StatusOK, gin.H{"message": "pong"})
     })
-    log.Fatal(http.ListenAndServe("127.0.0.1:8088", mux))
+    log.Fatal(router.Run("127.0.0.1:8088"))
 }
 ```
 
 ```sh
-gofmt -w cmd/api/main.go
+mkdir -p cmd/api migrations internal/app internal/config internal/httpapi
+mkdir -p internal/modules/users internal/modules/auth internal/platform
+go get github.com/gin-gonic/gin@v1.12.0
 go run ./cmd/api
 ```
 
-另开一个终端执行 `curl -i http://127.0.0.1:8088/api/ping`。验收时看三处：状态码为 200，响应头有 `application/json`，正文里有 `"pong"`。把 curl 改成 `curl -i -X POST http://127.0.0.1:8088/api/ping`，预测状态码再执行，应该看到 405。回到第一个终端按 Ctrl-C。后面把这段临时入口替换成正式启动代码。
+**验收**　另开终端执行 `curl -i http://127.0.0.1:8088/api/ping`，确认状态码 200、JSON 响应头和 pong。按 Ctrl-C 停服务。后面将入口改成 `main → 读取配置 → app.Run`，让 HTTP 函数专心处理请求。每次改完 Go 代码都要重新运行服务。
 
-## 第 2 课 · 建表，让数据跨过一次重启
+## 第 2 课 · 用 MySQL 定义用户，再让 GORM 连进去
 
-**动手。** 把驱动和密码库的版本固定下来。Go 只会把 `internal/` 中的包提供给这个项目内的调用者，用它来容纳接下来的实现。
+先写建表 SQL，再写 Go 结构体。在这个项目里，一个用户有不可复用的数字 ID、可搜索的用户名和显示名、bcrypt 密码哈希、状态、管理员标记、会话版本号、创建时间。下笔前预测两种结果：新增 `Lin` 后再新增 `lin` 会怎样？多个实例同时首次启动时，数据库凭什么最多保留一个管理员？
 
-```sh
-mkdir -p internal/platform/sqlite internal/config internal/app
-mkdir -p internal/modules/users internal/modules/auth internal/httpapi
-go get github.com/mattn/go-sqlite3@v1.14.22 golang.org/x/crypto@v0.32.0
-```
-
-先写 `internal/platform/sqlite/schema.sql`。动笔前问自己三个问题：两个人能不能同时注册同一个用户名？普通账号能不能成为后台管理员？管理员退出后，旧的 Cookie 怎样立即失效？
-
-| 表 | 需要存的东西 | 由数据库守住的条件 |
-| --- | --- | --- |
-| users | 自增 ID、用户名、显示名、bcrypt 密码哈希、状态、管理员标记、创建时间 | 用户名大小写不敏感且唯一，状态取 active 或 disabled，初始管理员唯一 |
-| sessions | 随机令牌的摘要、用户 ID、到期时间 | 摘要唯一，用户 ID 引用 users 的主键 |
-
-把用户名列声明为 `TEXT NOT NULL COLLATE NOCASE UNIQUE`，用 `CHECK` 限制状态。可以为管理员标记建部分唯一索引，只约束标记为真的行。所有建表和建索引语句使用 `IF NOT EXISTS`。手写完先在内存库检查 SQL：
+1. 用 InnoDB、`BIGINT AUTO_INCREMENT` 主键和 `utf8mb4` 编码。用户名用大小写不敏感的排序规则和唯一索引，长度最多 32。显示名最长 64 个字符。哈希存入独立列，状态限定为 `active` 或 `disabled`。
+2. 给管理员身份加上数据库唯一约束，同时让多行普通用户可以共存。试着用 MySQL 唯一索引允许多个 NULL 的规则来设计。会话版本号设为整数并给初始值，稍后改密时递增。
+3. 把 SQL 保存在版本控制中。先把自己的迁移命名为 `migrations/001_users.sql`，用 MySQL 客户端执行，接着运行 `SHOW CREATE TABLE users` 和 `SHOW INDEX FROM users`。先看真实约束，再写对应的 GORM 映射。
+4. 在 `internal/platform/mysql/db.go` 封装连接。引入 `gorm.io/driver/mysql` 和 `gorm.io/gorm`，用 `gorm.Open` 建连接，从 `db.DB()` 取出底层连接池，设置最大打开数、空闲数和连接生命周期。启动阶段用可超时的 context 检查连通性。调用者在服务结束时关闭连接池。
 
 ```sh
-sqlite3 :memory: -cmd '.read internal/platform/sqlite/schema.sql' '.schema'
+go get gorm.io/gorm@v1.31.2 gorm.io/driver/mysql@v1.6.0
 ```
 
-再写同包的 `db.go`。让一个打开数据库的函数接收路径，返回 `(*sql.DB, error)`。用 `os.MkdirAll` 创建父目录；用 `_ "github.com/mattn/go-sqlite3"` 注册驱动；通过 `//go:embed schema.sql` 把建表语句编入程序。这个函数负责打开连接、启用外键、执行 schema，在初始化失败时关闭资源。练习版可以限制为一个打开的连接，进入事务后所有查询一律经由 `tx` 发出，否则可能在等待自己占用的连接。
+把下面这个片段放进一个返回 error 的临时连接检查函数里，`ctx` 和 `dsn` 由调用者传入。独立检查结束就关闭连接池。正式的 Open 将长生命周期的连接交给 app 管理，由 app 在退出时关闭。开启 TranslateError 后，MySQL 的重复键错误可以通过 `errors.Is(err, gorm.ErrDuplicatedKey)` 识别。
 
-**验收。** 在 `db_test.go` 里用 `filepath.Join(t.TempDir(), "admin.db")` 打开数据库，两次打开之间调用 `Close()`。每次用下面的查询检查两张表都存在，再执行 `go test -v ./internal/platform/sqlite`。你现在有一条能发现 schema 拼写错误、又能验证重复启动的检查。
+```go
+db, err := gorm.Open(mysql.Open(dsn), &gorm.Config{TranslateError: true})
+if err != nil {
+    return err
+}
+pool, err := db.DB()
+if err != nil {
+    return err
+}
+defer pool.Close()
+return pool.PingContext(ctx)
+```
+
+在 `services-practice` 下执行你的 SQL。这里用容器已配置的练习账号连接，不需要在主机安装 mysql 客户端。
+
+```sh
+docker compose -f ../compose.yaml exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u "$MYSQL_USER" adminpractice' < migrations/001_users.sql
+docker compose -f ../compose.yaml exec mysql mysql -uworkshop -p adminpractice -e 'SHOW CREATE TABLE users; SHOW INDEX FROM users;'
+```
+
+去 `SHOW CREATE TABLE` 的输出里找到下面两行。普通账号的 admin_slot 为 NULL，可以存在多个；管理员的 admin_slot 总是 1，两个并发 INSERT 只有一个能成功。
 
 ```sql
-SELECT count(*) FROM sqlite_master
-WHERE type = 'table' AND name IN ('users', 'sessions');
--- 应当得到 2
+admin_slot TINYINT GENERATED ALWAYS AS (IF(is_admin, 1, NULL)) STORED,
+UNIQUE KEY uk_users_admin_slot (admin_slot)
 ```
 
-如果这是你写的第一个数据库测试，可以从这个最小版本起步。让测试通过后，再把打开、检查、关闭的过程重复一次，验证重复启动。
+写 GORM 模型时，若内部类型命名为 `record`，GORM 默认会猜表名 records。显式实现 `func (record) TableName() string { return "users" }`，以 `time.Time` 接收 DATETIME，公开 DTO 再把时间格式化为 RFC 3339。对照[MySQL DDL](../services/migrations/001_users.sql)和[连接池](../services/internal/platform/mysql/db.go)。
 
-```go
-package sqlite
+**验收**　服务能连接刚建好的库。把 DSN 的端口临时改成一个空闲端口再启动一次，预期得到连接失败并退出。恢复正确端口。能用 mysql 命令连上、Go 查询时间列却报 Scan 错误时，检查 DSN 的 `parseTime=true` 和 Go 字段类型。
 
-import (
-    "path/filepath"
-    "testing"
-)
+## 第 3 课 · 创建第一个管理员，让重复启动可重试
 
-func TestOpenCreatesTables(t *testing.T) {
-    db, err := Open(filepath.Join(t.TempDir(), "admin.db"))
-    if err != nil {
-        t.Fatal(err)
-    }
-    defer db.Close()
-    var n int
-    err = db.QueryRow("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('users','sessions')").Scan(&n)
-    if err != nil || n != 2 {
-        t.Fatalf("table count=%d, err=%v", n, err)
-    }
-}
-```
-
-对照 [SQLite 初始化](../services/internal/platform/sqlite/db.go) 和[建表语句](../services/internal/platform/sqlite/schema.sql)。
-
-## 第 3 课 · 跑出第一个可持久化的管理员
-
-**动手一，配置。** 在 `internal/config` 定义一个结构体，把启动地址、数据库文件、初始用户名和初始密码集中读取。把临时的 `main` 拆开，让 `cmd/api` 只调用 `internal/app` 并报告启动错误。后面每写完一层，就在 app 中多装配一个依赖。
-
-| 环境变量 | 缺省值或用途 |
-| --- | --- |
-| ADMIN_ADDR | 127.0.0.1:8088 |
-| ADMIN_DB | data/admin.db，相对启动工作目录 |
-| ADMIN_USERNAME | admin，首次初始化用 |
-| ADMIN_PASSWORD | 首次初始化必填，8–72 字节 |
-
-**动手二，区分两种模型。** 在 `internal/modules/users` 写 `User`，导出 `ID`、`Username`、`DisplayName`、`Status` 和 `CreatedAt` 并设置相应的 JSON 标签。把密码哈希和管理员标记留在服务端。给业务服务结构体放一个 `*sql.DB` 字段，通过构造函数注入，这样测试可以换成临时数据库。
-
-**动手三，初始化。** 在 app 打开数据库后调用初始化方法。方法先查是否已有管理员，有就成功返回。仅在第一次创建时验证用户名和密码。用户名为 3–32 位英文字母、数字、下划线、点或连字符；密码按 `len(password)` 检查字节数，中文密码的字节数与字数不同。哈希的核心只有一行：
-
-```go
-hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-```
-
-初始化代码在事务里使用同一个 `tx` 完成「查是否已有管理员 → 写入首个管理员 → 提交」。可以让公共的插入函数接收一个只需要 `QueryRowContext` 方法的小接口。这样初始化传入 `*sql.Tx`，普通新增传入 `*sql.DB`，两条路径共用相同的校验和哈希逻辑。
-
-生成哈希后，先处理 `err`，再用带 `?` 占位符的 INSERT 写入，状态设为 `active`，管理员标记设为真。让数据库也约束唯一性。不要在每次启动时执行更新密码的操作，否则服务重启会把管理员自己修改的密码覆盖掉。
-
-**验收。** 此时 app 可以暂时保留上一课的 ping 路由。选择一个新的临时库，下面的示例密码专供这份临时库和后续 curl 使用。同一个后端终端保留到第 8 课。
+在 `internal/modules/users` 写 `Service`，构造函数接收 `*gorm.DB`。把持久化模型和返回给浏览器的 `User` 分开。返回对象只含 `id`、`username`、`displayName`、`status`、`createdAt`。在 `internal/config/config.go` 读取环境变量，在 app 中先连接依赖，再初始化管理员，最后开始监听。
 
 ```sh
-export ADMIN_DB="$(mktemp -d)/workshop.db"
+go get golang.org/x/crypto/bcrypt@v0.48.0
 export ADMIN_USERNAME=admin
 export ADMIN_PASSWORD='Practice-Admin-42'
-go run ./cmd/api
 ```
 
-看到监听日志后按 Ctrl-C，再运行 `sqlite3 "$ADMIN_DB" 'SELECT id, username, status FROM users;'`，应只有一行 admin。执行 `unset ADMIN_PASSWORD`，再次启动，仍应成功且没有第二个管理员。下课前按 Ctrl-C。看一眼自己写的表，解释为什么凭数据库里存储的值可以验证口令，又不必把明文放进 users 表。
+这个示例密码用于本机练习库和后续 curl。自己实现 `Bootstrap(ctx, username, password)`，按下面的顺序检查：
 
-对照 [config](../services/internal/config/config.go)、[启动装配](../services/internal/app/run.go) 和[用户模块](../services/internal/modules/users/service.go)。
+1. 先看是否已经有管理员。已有时直接成功返回，启动变量仅在首次创建时使用。
+2. 检查用户名是否满足 `^[A-Za-z0-9_.-]{3,32}$`。密码长度按 UTF-8 **字节数**检查，为 8–72 字节。用 `bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)` 生成哈希，处理错误后再入库。
+3. 用 GORM 的 `Create` 插入管理员。让唯一索引处理同时创建的竞争。遇到重复键后重新确认管理员确实存在，其他错误返回给调用者。
 
-## 第 4 课 · 登录一次，认得下一次请求
-
-**先写业务，再碰 HTTP。** 在 `internal/modules/auth` 写三个操作：验证账号并签发会话、根据令牌查当前用户、注销一条会话。它们接收 `context.Context`，只处理普通的 Go 值；把“从 Cookie 读写字符串”留给下一课的 handler。
-
-1. 登录时用占位符查用户，在服务端读取哈希。调用 `bcrypt.CompareHashAndPassword(hash, []byte(password))`。只有密码正确、状态为 active 且具有管理员标记的账号可以通过。不存在的用户名和错误口令对外使用相同的认证失败结果。
-2. 用 `crypto/rand` 生成 32 字节，将它编码成可以放入 Cookie 的字符串。用 SHA-256 给这个字符串计算摘要，保存摘要、用户 ID 和八小时后的到期时间。把原始字符串交给 HTTP 层。这样即使同一个管理员连续登录两次，也会得到不同的凭据。
-3. 查询当前用户时，用同样算法计算收到的 Cookie 的摘要，关联 sessions 和 users，同时检查到期时间、用户当前状态及管理员标记。没有有效记录时返回可由 handler 识别的认证错误。
-4. 退出时按摘要删除会话。查询会话和删除会话都应在 SQL 中绑定参数。给 SQL 调用传入收到的 context，让超时或取消能沿调用链传下去。
-
-一段可以单独写出来的核心代码是令牌生成。把下面三种值分别写在纸上：随机字节、交给浏览器的字符串、存进数据库的摘要。查询会话时，从其中哪一个可以重新算出数据库里的值？
+把前三课串起来。让 `cmd/api/main.go` 调用 `app.Run(config.Load())`。`Run` 暂时保留 ping 路由，在启动它之前完成下面几步。之后把 `users.New(db)` 得到的同一个对象交给认证模块与 HTTP 层：
 
 ```go
-var raw [32]byte
-if _, err := rand.Read(raw[:]); err != nil {
-    return users.User{}, "", err
+db, err := mysql.Open(ctx, cfg.MySQLDSN)
+if err != nil {
+    return err
 }
-token := base64.RawURLEncoding.EncodeToString(raw[:])
+pool, err := db.DB()
+if err != nil {
+    return err
+}
+defer pool.Close()
+userService := users.New(db)
+if err := userService.Bootstrap(ctx, cfg.AdminUsername, cfg.AdminPassword); err != nil {
+    return err
+}
+// 接下来启动本课的 ping 服务，使连接池保持打开。
+```
+
+这里的 mysql 包指你编写的 `internal/platform/mysql`。用 `go run ./cmd/api` 启动，然后另开终端连接 `adminpractice` 库进行验收。
+
+**验收**　首次启动后，在 MySQL 客户端执行以下查询。按 Ctrl-C 结束服务，执行 `unset ADMIN_PASSWORD` 并再次启动。原管理员和密码仍应有效。
+
+```sql
+SELECT id, username, display_name, status, session_version FROM users ORDER BY id;
+SELECT COUNT(*) FROM users;
+```
+
+当库最初为空时，两次启动后都应只有一行。接着用 GORM 创建一名普通用户并尝试大小写变体的同名账号，确认唯一索引生效。对照[用户模块](../services/internal/modules/users/service.go)和[启动装配](../services/internal/app/run.go)。
+
+## 第 4 课 · 在 Redis 签发、验证和撤销会话
+
+```sh
+go get github.com/redis/go-redis/v9@v9.22.0
+```
+
+用 `redis.NewClient` 读入地址和可选密码，用带超时的 `Ping(ctx)` 在启动时确认 Redis 可用。把 Redis 客户端和用户查询能力传给 auth 模块。先完成三个 Go 方法 `Login`、`Current`、`Logout`，下一课再将它们接到 Gin。
+
+| 操作 | MySQL / GORM | Redis |
+| --- | --- | --- |
+| 登录 | 按用户名查询启用的管理员，用 bcrypt 核对密码，同时取出当前会话版本 | 生成随机令牌，将用户 ID 和刚验证的版本写入一个带 8 小时 TTL 的键 |
+| 识别当前用户 | 按用户 ID 检查身份、状态和版本 | 对 Cookie 令牌求摘要，GET 对应键。键不存在或已过期时返回未登录 |
+| 退出 | 无须修改用户 | 按当前令牌的摘要 DEL 一个键 |
+| 管理员改密 | 在同一次更新中写新哈希并递增会话版本 | 先前签发的所有令牌在下次鉴权时失效，旧键到期自动回收 |
+
+练习第一步是算出键。用 `crypto/rand` 生成 32 字节，Base64 URL 编码为 Cookie 值。对这个字符串做 SHA-256，按十六进制编码，键为 `<前缀>:session:<摘要>`。示意代码中的 `payload` 是序列化后的用户 ID 和版本：
+
+```go
 digest := sha256.Sum256([]byte(token))
-// INSERT 时绑定 digest[:]，登录成功时返回 token。
+key := fmt.Sprintf("%s:session:%x", prefix, digest)
+err := client.Set(ctx, key, payload, 8*time.Hour).Err()
 ```
 
-再想一个并发情形：校验旧密码时，另一请求刚刚修改了密码。可以用 `INSERT INTO sessions … SELECT … FROM users WHERE id = ? AND password_hash = ?` 附带验证过的哈希，同时检查状态和标记。影响行数为 0 时拒绝签发会话，从而保住“改密后旧凭据失效”这条约束。
+一次 SET 同时指定 TTL，写入成功后才能给浏览器发 Cookie。读取时要区分 `redis.Nil` 和 Redis 连接错误，前者表示需要重新登录，后者表示依赖故障。MySQL 的版本比较解决了一个竞态：即使请求 A 用旧密码验证通过，而请求 B 在 A 写入 Redis 前完成改密，A 存进去的旧版本也不能再通过鉴权。
 
-**验收。** 新建 auth 包测试，用第 3 课的方法在临时库里创建管理员。亲手写下这组断言，然后运行 `go test -v ./internal/modules/auth`：
+**验收**　可以先在模块测试中调用登录两次，取得不同的令牌。退出其中一个，另一个仍然可用。下一课接好 HTTP 后，用 `redis-cli` 亲自观察键和值。对照[Redis 客户端](../services/internal/platform/rediscache/client.go)和[认证模块](../services/internal/modules/auth/service.go)。
 
-```text
-Login(admin, 错误密码) → 认证失败，sessions 行数为 0
-Login(admin, 正确密码) → 非空令牌 A；再登录一次 → 令牌 B，与 A 不同
-Current(A) → 当前管理员的 ID
-Logout(A) → 成功；Current(A) → 认证失败；Current(B) → 仍然成功
-把 B 对应会话的到期时间改到过去，再次 Current(B) → 认证失败
+## 第 5 课 · 用 Gin 接好登录、当前用户和退出
+
+在 `internal/httpapi` 增加 `New(authService, userService)`。用 `router.Group("/api")` 组织路由，为需要登录的路由加鉴权中间件。中间件读 Cookie，调用 `auth.Current`，失败时调用 `c.Abort()` 并写错误响应，成功时通过 Gin context 把当前用户交给后面的 handler。操作人 ID 来自认证结果。
+
+| 方法和路径 | 输入 | 成功结果 |
+| --- | --- | --- |
+| POST /api/auth/login | JSON 的 username、password | 200，`{"data":用户}` 和 Set-Cookie |
+| GET /api/auth/me | 会话 Cookie | 200，`{"data":用户}` |
+| POST /api/auth/logout | 会话 Cookie | 204，清除 Cookie 并使 Redis 键失效 |
+
+登录 Cookie 使用 `admin_session`、`Path=/`、`HttpOnly`、`SameSite=Strict` 和八小时有效期。统一输出 `{"error":"原因"}`。账号或密码不正确、Cookie 缺失或失效应返回 401。依赖不可用应返回服务错误。对 JSON 输入限制体积并校验 Content-Type。开发时由 Umi 代理同源请求。
+
+先在 `internal/httpapi/router.go` 写出最小的一组路由。这里的 `a` 是持有 auth 和 users 服务的 API 对象。鉴权中间件用 `c.Set("adminUser", user)` 存入已验证用户，再调用 `c.Next()`。后面的更新和删除 handler 从同一处取操作人。
+
+```go
+api := router.Group("/api")
+api.POST("/auth/login", a.login)
+api.POST("/auth/logout", a.logout)
+protected := api.Group("", a.requireAdmin)
+protected.GET("/auth/me", a.me)
 ```
 
-上面是行为草图，方法名可自己取。容易混淆的地方是两种哈希各有用途：bcrypt 验证用户选择的密码，SHA-256 用于查找服务端生成的高随机性令牌。对照[认证模块](../services/internal/modules/auth/service.go)。
+在 app 中用 `rediscache.Open(ctx, cfg.RedisAddr, cfg.RedisPassword)` 取得客户端，退出时关闭它。`auth.New(userService, cache, cfg.RedisPrefix)` 取得认证服务，再把 `httpapi.New(authService, userService)` 交给 HTTP server 监听。这时可以撤掉第 1 课的临时 ping 路由。
 
-## 第 5 课 · 把会话接到 HTTP
-
-**动手。** 在 `internal/httpapi` 先写登录相关的三个接口。用 Go 1.22 的方法路由注册到 `http.NewServeMux()`。在 handler 中按“读取输入 → 调用业务方法 → 写响应”的顺序写。每个错误出口写完状态码后立即 `return`，避免同一请求被写两次。
-
-| 方法和路径 | 输入 | 成功 | 失败分支 |
-| --- | --- | --- | --- |
-| POST /api/auth/login | JSON 的 username、password | 200，`{"data":用户}` 和 Set-Cookie | 错误账号或口令 401 |
-| GET /api/auth/me | 会话 Cookie | 200，`{"data":用户}` | 缺少或过期的会话 401 |
-| POST /api/auth/logout | 会话 Cookie | 204，清除 Cookie | 旧凭据此后访问 me 得到 401 |
-
-- 写一个 JSON 响应函数：先设 `Content-Type`，再写状态码，最后 Encode。204 直接结束。错误响应约定为 `{"error":"给用户看的原因"}`。
-- 登录成功用 `http.SetCookie` 设置 `admin_session`。指定 `Path=/`、`HttpOnly`、`SameSite=Strict` 和八小时的有效期。注销时先让服务端会话失效，再用同名、同路径且 `MaxAge: -1` 的 Cookie 告知浏览器清除。
-- 写鉴权包装器，读 `r.Cookie("admin_session")`，查会话，失败返回 401，成功将服务端查到的用户交给下一个 handler。下面的用户接口全部用它包装。操作人 ID 只能来自这里。
-- 将读取 JSON 和业务错误到 HTTP 状态码的映射集中起来。限制请求体大小，拒绝拼错的字段。意外的数据库错误记录在服务端，给客户端返回 500 和简短的失败原因。
-- 回到 app，组装已有的 db、users、auth、router，替换临时的 ping 路由。为 `http.Server` 设置超时，结束时关闭数据库。现在可独立运行登录流程。
-
-参考实现还会拒绝浏览器标为跨站的写请求。会话 Cookie 在直接的 HTTPS 连接下带 Secure，本地 HTTP 开发通过 Umi 开发服务器的同源代理联调。
-
-**组装检查。** 在 app 打开 db 并完成 Bootstrap 后，先创建 `auth.New(db)` 和 `users.New(db)`，然后调用 `httpapi.New(authService, userService)`，将返回值填入 `http.Server.Handler`。让 `cmd/api/main.go` 通过 `app.Run(config.Load())` 启动服务。在后续课中，每次修改 Go 代码，先在后端终端按 Ctrl-C，再运行 `go run ./cmd/api`。沿用同一个 ADMIN_DB，前一课创建的会话才能继续用。
-
-**验收。** 用第 3 课那个临时库启动服务。另开终端，将下面的变量和命令放在**同一个**终端执行；后面几课都复用它们。curl 的 `-c` 保存服务端颁发的 Cookie，`-b` 在请求中带回它。
+服务监听后，在**一个新的终端**执行下面的命令，并在后面几课复用该终端的变量。示例假定你用第 3 课的密码初始化了一个新库。
 
 ```sh
 api=http://127.0.0.1:8088/api
@@ -219,29 +238,49 @@ curl -i -c "$jar" -H 'Content-Type: application/json' \
 curl -i -b "$jar" "$api/auth/me"
 ```
 
-第一次请求 me 应返回 401，登录后带上 Cookie 应返回 200。登录响应应有 `Set-Cookie: admin_session=…` 和管理员的公开字段。把凭据留在这个终端，用于后续步骤。如果登录成功但 me 总是 401，分别检查 `-c/-b` 文件是否相同、两次 URL 的主机是否相同、Cookie 路径是否覆盖 `/api/auth/me`。
+**验收**　依次得到 401、200、200。从 `admin/services-practice` 运行下面的命令，定位**刚才这个 Cookie** 对应的键。在一个有多次登录的库里，这比任选一个键更容易验证退出是否只影响当前会话。以下示例使用第 0 课设置的键前缀 `practice`，命令中的 shasum 用于计算 SHA-256。
 
-对照 [HTTP 路由和鉴权](../services/internal/httpapi/router.go) 和[认证接口](../services/internal/httpapi/auth.go)。
-
-## 第 6 课 · 先做一条用户记录，再做一页
-
-**动手一，新增。** 给 users 服务加 `Create(ctx, input)`。输入只有 username、displayName、password、status。显示名先 `strings.TrimSpace`，再用 `utf8.RuneCountInString` 检查 1–64 个字符。复用第 3 课的用户名和密码校验。普通账号的管理员标记在服务端设为假。INSERT 成功后取回公开字段，遇到唯一约束冲突则返回可识别的业务错误，由 handler 映射到 409。这样两个同时提交的同名请求也只会成功一次。
-
-**动手二，列表。** 给服务加 `List(ctx, q, status, page, pageSize)`。在 handler 把 URL 参数转成整数，省略时使用 1 和 10。在业务层校验页码为 1–1,000,000、每页为 1–100、状态合法。用同一个过滤条件查询 `COUNT(*)` 和当页记录。两个查询放在一个事务里，以便 `total` 和这一页的 items 对应同一份数据。
-
-可以先在 sqlite3 里把 `?` 替换成字面值跑通 SELECT，再回到 Go 用参数绑定。参考实现的查询骨架如下：
-
-```sql
-SELECT id, username, display_name, status, created_at
-FROM users
-WHERE (? = '' OR status = ?)
-  AND (instr(lower(username), lower(?)) > 0 OR instr(lower(display_name), lower(?)) > 0)
-ORDER BY id DESC LIMIT ? OFFSET ?;
+```sh
+token=$(awk '$6=="admin_session" {print $7}' "$jar")
+digest=$(printf '%s' "$token" | shasum -a 256 | cut -d ' ' -f 1)
+key="practice:session:$digest"
+docker compose -f ../compose.yaml exec -T redis redis-cli GET "$key"
+docker compose -f ../compose.yaml exec -T redis redis-cli TTL "$key"
 ```
 
-参数依次为 `status, status, q, q, pageSize, (page-1)*pageSize`。空搜索词能匹配所有名字。遍历 `rows.Next()` 后检查 `rows.Err()`。将结果初始化为非 nil 的空切片，这样没命中时前端仍能收到 `[]`。
+GET 应显示用户 ID 和版本，例如 `{"userId":1,"version":1}`。刚登录的 TTL 应在 1–28800 秒之间。退出前可以先保留会话做下一课的练习。对照 [Gin 路由](../services/internal/httpapi/router.go)和[认证 handler](../services/internal/httpapi/auth.go)。
 
-**接入路由。** `POST /api/users` 成功返回 201 和 `{"data":用户}`，`GET /api/users` 返回 200 和 `{"data":{"items":[...],"total":记录数}}`。先执行一遍不带 Cookie 的请求，应当得到 401；再用第 5 课的 jar 验证业务流程。
+## 第 6 课 · 用 GORM 写新增、筛选和分页
+
+先实现 `Create(ctx, input)`，再接 `POST /api/users`。输入含 username、displayName、password、status。复用第 3 课的校验，显示名去除首尾空白后按 Unicode 字符计数，为 1–64 个字符。服务端赋予普通用户身份。用 GORM 创建记录后从模型转为公开 DTO，返回 201。把用户名唯一索引冲突映射为 409。
+
+实现 `List(ctx, q, status, page, pageSize)` 并接 `GET /api/users`。先处理成功案例，再处理没有匹配项的情况：
+
+1. 从 `c.Query` 读取参数，页码默认 1，每页默认 10，上限 100。无效状态或分页返回 400。
+2. 用 `Where("status = ?", status)` 绑定状态。搜索用户名或显示名时，要让 `%` 和 `_` 也能作为普通字符被搜索。可以用 MySQL 的 `LOCATE(?, username) > 0` 表达字面子串匹配。始终把搜索词作为参数传给 GORM。
+3. 将筛选条件复用于 `Count(&total)` 和 `Order("id DESC").Limit(size).Offset((page-1)*size).Find(&rows)`。总数在分页前统计。通过同一个读事务取得一致的总数和记录。
+4. 输出 `{"data":{"items":[...],"total":n}}`。空列表返回空数组。没有匹配项的普通列表查询仍返回 200。
+
+先单独写好这段分页查询，再把它放进只读事务。这里的 `tx` 是事务中的 GORM 连接，`total` 和 `rows` 是待填充的结果；这一页的长度由 `len(rows)` 给出，所有匹配记录的数量由 `total` 给出。
+
+```go
+query := tx.Model(&record{})
+if status != "" {
+    query = query.Where("status = ?", status)
+}
+if q != "" {
+    query = query.Where("(LOCATE(?, username) > 0 OR LOCATE(?, display_name) > 0)", q, q)
+}
+var total int64
+if err := query.Count(&total).Error; err != nil {
+    return err
+}
+var rows []record
+err := query.Select("id, username, display_name, status, created_at").
+    Order("id DESC").Limit(size).Offset((page-1)*size).Find(&rows).Error
+```
+
+收到 err 时回滚事务。查询成功时，逐行调用公开模型转换函数填充 items，再把结果交给 handler。把 `q` 换成百分号，在数据库里查不到含百分号的名字时应得到空列表。
 
 ```sh
 create='{"username":"lin.demo","displayName":"小林","password":"Member-pass-42","status":"active"}'
@@ -251,93 +290,56 @@ curl -sS -b "$jar" "$api/users?q=lin.demo&status=active&page=1&pageSize=1"
 curl -sS -b "$jar" "$api/users?q=lin.demo&status=active&page=2&pageSize=1"
 ```
 
-两次新增依次返回 201 和 409。列表第一页有一项，第二页为空，两页 total 都为 1。抄下返回的这名用户的 `id`。给查询换上 `pageSize=0`，应得到 400。再把状态改成 disabled 查询，total 应变为 0。
+**验收**　两次新增依次返回 201 和 409。第一页有一项，第二页为空，total 都等于 1。记下新建普通用户的 ID。用 mysql 客户端执行 `SELECT id, username, display_name FROM users ORDER BY id DESC;`，核对接口返回的 ID。
 
-对照 [users 服务](../services/internal/modules/users/service.go) 和[用户 HTTP 接口](../services/internal/httpapi/users.go)。
+## 第 7 课 · 在一个 MySQL 事务里修改用户与会话版本
 
-## 第 7 课 · 编辑、停用和删除
+路由为 `PATCH /api/users/:id` 和 `DELETE /api/users/:id`。从 `c.Param("id")` 取正整数。给 PATCH 的可选字段使用指针，例如 `Password *string`。省略 password 时保留原哈希，显式提交空密码应报 400。
 
-**动手。** 给 users 模块增加更新和删除方法。路由为 `PATCH /api/users/{id}` 和 `DELETE /api/users/{id}`。在 handler 里用 `r.PathValue("id")` 取正整数；把认证包装器提供的操作人 ID 和路径中的目标 ID 分别传给业务层。
+1. 校验目标和操作人。禁止删除或停用当前管理员，返回 409。不存在的用户返回 404。先在 Go 中验证输入并计算新密码哈希，缩短持有数据库锁的时间。
+2. 用 `db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { ... })` 执行更新。用字段白名单构造 `map[string]any`，只提交允许更改的列。用锁定行或原子表达式处理并发修改。
+3. 当密码变化或账号被停用时，将 `gorm.Expr("session_version + 1")` 和其余变更写在同一事务中。认证模块每次请求都会检查这个版本。此设计不需要在改密事务里遍历 Redis，也能在提交后拒绝所有旧凭据。
+4. 返回更新后的公开字段。DELETE 成功后返回 204。对普通用户的重复删除应返回 404。
 
-给 PATCH 的输入使用指针字段。下面两次请求只差一个字段，预期行为完全不同：
-
-```json
-{"displayName":"小林同学"}
-```
-
-```json
-{"displayName":"小林同学","password":""}
-```
-
-第一条应当保留旧密码，第二条应当报 400。把 `Password` 声明为 `*string` 后，缺省字段是 nil，提交空字符串会得到非 nil 指针。对 displayName 和 status 采用相同的处理。校验后只更新收到的字段，空对象也应返回 400。用户名作为稳定的登录标识，编辑表单只展示它。
-
-1. 先写保护条件。操作人和目标是同一人时，禁用或删除返回 409。
-2. 更新密码时先生成新哈希。在一个事务中更新用户并删除该用户的会话；禁用也清理会话。任一步失败就回滚。修改显示名可以保留会话。
-3. 查询或更新不存在的目标，把 `sql.ErrNoRows` 转成“用户不存在”。DELETE 则检查 `RowsAffected()`，为零时返回 404。成功更新返回 200 和更新后的公开字段，成功删除返回 204。
-4. 保持状态切换可逆。把 `status` 从 disabled 改回 active 走同一个 PATCH；删除使用单独的 DELETE 操作。
-
-**验收。** 把刚才抄下的用户 ID 输入终端，不要选管理员。写操作的 curl 都带 `-i`，可以验证空响应体对应的状态码。执行 read 后输入刚才的 id 并按回车。
+在 curl 终端输入上课创建的**普通用户** ID：
 
 ```sh
 read -r id
 curl -i -X PATCH -b "$jar" -H 'Content-Type: application/json' \
   -d '{"displayName":"小林同学","status":"disabled"}' "$api/users/$id"
 curl -sS -b "$jar" "$api/users?q=lin.demo&status=disabled"
-curl -i -X PATCH -b "$jar" -H 'Content-Type: application/json' \
-  -d '{"status":"active"}' "$api/users/$id"
 curl -i -X DELETE -b "$jar" "$api/users/$id"
 curl -i -X DELETE -b "$jar" "$api/users/$id"
 ```
 
-两次删除依次返回 204 和 404。最后用管理员自己的 ID 尝试停用，验证 409；只修改管理员的显示名，验证原 Cookie 继续可用。用临时库给管理员修改密码后，带旧 Cookie 访问 me 应返回 401，用新密码重新登录才能继续。
+**验收一**　返回的新状态为 disabled，筛选可命中，连续两次删除得到 204 和 404。
 
-## 第 8 课 · 固定回归测试，再接上页面
+**验收二**　退出、改密各验证一次。先执行 `curl -i -X POST -b "$jar" "$api/auth/logout"`，再用旧 jar 请求 me，依次得到 204 和 401。对第 5 课的键执行 TTL，应返回 -2。然后分别登录两次，用 `-c` 保存为两个 Cookie 文件，记录 MySQL 中管理员的 `session_version`。用第一个会话修改自己的密码，检查版本号增大，再用两个旧 Cookie 分别请求 me，都应返回 401。用新密码登录应返回 200。对照[用户业务方法](../services/internal/modules/users/service.go)和[用户 handler](../services/internal/httpapi/users.go)。
 
-先选一个值得长期保留的断言：没有 Cookie 时，即使知道用户列表的 URL 也读取不到数据。下面这段代码可以写进 `internal/httpapi/router_test.go`；它使用参考版的构造函数名。如果自己给函数起了别的名字，在这里对应调整。
+## 第 8 课 · 在真实 MySQL 和 Redis 上回归，再接前端
 
-```go
-package httpapi_test
+第一条测试可以从“未登录请求不能读用户列表”开始。用 `httptest.NewRequest` 和 `httptest.NewRecorder`，将请求交给 Gin 的 `ServeHTTP`，断言状态码是 401。然后逐步补上会触及真实依赖的断言：
 
-import (
-    "net/http"
-    "net/http/httptest"
-    "path/filepath"
-    "testing"
+| 场景 | 验收条件 |
+| --- | --- |
+| 用户名重复、分页、状态筛选 | 从 MySQL 的唯一索引、排序和过滤得到预期的 409、items 和 total |
+| 两次登录、其中一个退出、另一个到期 | 退出只撤销一个令牌，Redis 的 TTL 到期后另一个令牌也得到 401 |
+| 重启服务或重新连接数据库 | 能读回先前创建的用户，原来的管理员凭据仍然有效 |
+| 改密码 | 同一管理员此前签发的所有会话都返回 401 |
 
-    "example.com/admin/services/internal/httpapi"
-    "example.com/admin/services/internal/modules/auth"
-    "example.com/admin/services/internal/modules/users"
-    "example.com/admin/services/internal/platform/sqlite"
-)
-
-func TestUsersRequiresLogin(t *testing.T) {
-    db, err := sqlite.Open(filepath.Join(t.TempDir(), "test.db"))
-    if err != nil {
-        t.Fatal(err)
-    }
-    t.Cleanup(func() { db.Close() })
-    router := httpapi.New(auth.New(db), users.New(db))
-    req := httptest.NewRequest(http.MethodGet, "/api/users", nil)
-    rec := httptest.NewRecorder()
-    router.ServeHTTP(rec, req)
-    if rec.Code != http.StatusUnauthorized {
-        t.Fatalf("GET /api/users: got %d, want 401; body=%s", rec.Code, rec.Body)
-    }
-}
-```
-
-继续扩展这份测试：初始化管理员，发登录请求，在 recorder 的 `Result().Cookies()` 里取出 Cookie；给下一次请求调用 `req.AddCookie(cookie)`。覆盖一次创建、一次重名和一次退出，再用旧 Cookie 请求 me。这样即使跳过前端，也能区分是路由、权限还是数据库的行为发生了变化。测试数据库始终放在 `t.TempDir()`。
+参考实现的集成测试会创建名字随机的临时 MySQL 库、执行同一份迁移，并为 Redis 会话使用独立前缀。清理仅作用于本次测试的数据。下面在**参考服务**上运行一遍，然后回练习目录用自己的实现补齐同样的断言。使用第 0 课 Compose 的本机测试管理员来获得临时建库权限。
 
 ```sh
-go fmt ./...
-go mod tidy
-go test -v ./...
+cd ../services
+export ADMIN_TEST_MYSQL_DSN='root:workshop-local-root@tcp(127.0.0.1:13306)/'
+export ADMIN_TEST_REDIS_ADDR='127.0.0.1:16379'
+go test -v -count=1 ./...
 go vet ./...
 ```
 
-写完自己的断言，还可以对照参考版的[接口与会话回归测试](../services/internal/httpapi/router_test.go)，找一条自己漏掉的分支补上。
+确认用户管理、会话生命周期、重连和并发初始化四个存储用例均显示 PASS。两项测试连接变量均未设置时，会跳过真实存储测试，仍运行 HTTP 边界测试。可以对照[测试环境装配](../services/internal/httpapi/integration_test.go)和[接口断言](../services/internal/httpapi/router_test.go)。
 
-**和真实前端联调。** 保持练习版服务运行。从仓库根目录另开一个终端执行：
+**联调。** 保持自己的 Go 服务运行，在第三个终端从仓库根目录执行：
 
 ```sh
 cd admin/web
@@ -345,24 +347,14 @@ corepack pnpm install --frozen-lockfile
 corepack pnpm dev
 ```
 
-打开 [本地后台](http://127.0.0.1:5173)。使用临时库里当前有效的管理员密码。依次走一遍「登录 → 新增用户 → 搜索 → 编辑 → 刷新 → 删除 → 退出」。在浏览器网络面板中找出下面三次往返：
+打开[本地后台](http://127.0.0.1:5173)，登录后创建一名用户。重启 Go 服务并刷新浏览器，检查当前身份和用户记录。退出后在网络面板里看 `GET /api/auth/me` 恢复为 401。完成练习可从 `admin/` 执行 `docker compose stop`；下次 `docker compose up -d --wait` 会复用原有数据卷。
 
-| 页面操作 | 应观察到的请求 | 成功标志 |
-| --- | --- | --- |
-| 登录 | POST /api/auth/login | 200 和 Set-Cookie |
-| 刷新用户管理 | GET /api/auth/me，随后 GET /api/users | 前一条恢复身份，后一条返回 items 和 total |
-| 退出后刷新 | POST /api/auth/logout，再 GET /api/auth/me | 204，刷新时 401，页面显示登录表单 |
+### 出错时先定位哪一层
 
-最后保留一名普通用户，重启后端再查列表，验证同一数据库中的用户仍在。带正确密码的普通用户登录后台也应收到 401。你现在既能解释请求走过哪些层，也有一组能在修改实现后重跑的验收方法。
-
-### 根据现象定位
-
-| 现象 | 下一步看哪里 |
+| 现象 | 检查方法 |
 | --- | --- |
-| 启动提示首次设置密码 | 确认 ADMIN_DB 指向之前的文件，或为空库设置一个 8–72 字节的 ADMIN_PASSWORD |
-| go-sqlite3 报需要 CGO | 运行 `go env CGO_ENABLED` 和 `cc --version`，装好 C 工具链并启用 CGO 后再运行 |
-| 端口被占用 | 例如用 `ADMIN_ADDR=127.0.0.1:18088 go run ./cmd/api` 启动后端，前端用 `API_TARGET=http://127.0.0.1:18088 corepack pnpm dev`；curl 的 api 变量也需同步 |
-| curl 成功，网页报无法连接 | 在浏览器网络面板看 /api 请求，确认 Umi 开发代理的目标端口上运行的是这套后端 |
-| 登录返回 415 | 查看请求头是否为 application/json；curl 的 -d 单独使用会发送表单类型 |
-| 搜索无结果后页面报错 | 查看响应体是否为 `{"data":{"items":[],"total":0}}`，检查空切片及字段名 |
-| 事务中的第二次查询一直不返回 | 检查事务内是否误用了 db 而非 tx，确保 rows 关闭并处理迭代错误 |
+| MySQL 报 Access denied 或 Unknown database | 用同一账号和库名通过 mysql 客户端登录，分别核对 MySQL 用户、授权和 DSN。MySQL 账号密码与后台管理员密码用途不同 |
+| MySQL 报 users 表不存在 | 用 `SELECT DATABASE()` 确认库，再执行版本控制中的建表 SQL。Compose 初始化脚本只会在空数据卷首次启动时运行 |
+| Redis 连接失败或 NOAUTH | 用对应实例的 redis-cli 测试 PING，设置 ADMIN_REDIS_ADDR 和可选的 ADMIN_REDIS_PASSWORD |
+| 登录成功，刷新后却是 401 | 核对 Cookie 的域名、路径和 Redis 前缀，检查对应键的 TTL，以及会话中版本与 MySQL 当前版本是否相同 |
+| curl 正常而网页连不到服务 | 核对 Umi 的 API_TARGET 和 Go 的 ADMIN_ADDR。前端默认为 5173，后端默认为 8088 |
